@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from benford import BENFORD_1, DIGITS_1, benford_from_counts, digit_table
+from benford import BENFORD_1, BENFORD_SECOND, DIGITS_1, benford_from_counts, digit_table, second_digit_test
 from core import D1, fraud_info, fraud_test, label_fraud, load_fraud, load_summary, search
 
 st.set_page_config(page_title="벤포드 재무제표 검사", page_icon="🔢", layout="wide")
@@ -36,7 +36,7 @@ st.caption(f"DART 사업보고서 재무제표 · 상장사 {df['stock_code'].nu
            f"사업연도 {years[0]}~{years[-1]} · 벤포드 이탈은 분식의 증거가 아니라 "
            "'더 들여다볼 곳'을 고르는 신호입니다.")
 
-tab1, tab2, tab3 = st.tabs(["회사 검색", "분식 기업 비교", "방법 설명"])
+tab1, tab2, tab4, tab3 = st.tabs(["회사 검색", "분식 기업 비교", "이익 두 번째 자릿수", "방법 설명"])
 
 # =============================================================================
 # 탭 1. 회사 검색
@@ -161,6 +161,68 @@ with tab2:
         else:
             st.info(f"위반 기간 자료가 있는 기업이 {res['n']}곳이라 검정은 하지 않았습니다(5곳 이상 필요). "
                     "위반 기간 연도의 자료를 더 추가하면 검정 결과가 나옵니다.")
+
+# =============================================================================
+# 탭 4. 이익 두 번째 자릿수
+# =============================================================================
+with tab4:
+    st.markdown(
+        "사람은 1.98억보다 2.0억을 훨씬 크게 느낍니다. 그래서 이익이 앞자리가 바뀌기 직전이면 경영진이 "
+        "살짝 끌어올려 넘기고 싶어 합니다. 그 흔적은 **두 번째 자릿수**에 남습니다. 이익이면 0이 많고 9가 적어지고, "
+        "손실이면 줄여 보이려 해서 반대가 됩니다 (Carslaw 1988, Thomas 1989).\n\n"
+        "회사마다 금액 하나씩만 쓰므로, 여러 금액이 합쳐지는 문제가 없습니다.")
+    c1, c2, c3 = st.columns([1, 1, 2])
+    metric = c1.radio("지표", ["op_income", "net_income"],
+                      format_func={"op_income": "영업이익", "net_income": "당기순이익"}.get)
+    sign = c2.radio("구분", ["이익", "손실"])
+    sel_years = c3.multiselect("사업연도", years, default=years)
+
+    sub = df[df["year"].isin(sel_years)]
+    vals = sub[metric].dropna()
+    vals = vals[vals > 0] if sign == "이익" else vals[vals < 0]
+    r2 = second_digit_test(vals, loss=(sign == "손실"))
+
+    if r2["n"] < 100:
+        st.info("표본이 너무 적습니다. 연도를 더 고르세요.")
+    else:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("회사-연도 수", f"{r2['n']:,}")
+        k2.metric("두 번째 자릿수 0", f"{r2['obs_prop'][0]:.1%}",
+                  f"{(r2['obs_prop'][0] - BENFORD_SECOND[0]) * 100:+.2f}%p", delta_color="off")
+        k3.metric("두 번째 자릿수 9", f"{r2['obs_prop'][9]:.1%}",
+                  f"{(r2['obs_prop'][9] - BENFORD_SECOND[9]) * 100:+.2f}%p", delta_color="off")
+        k4.metric("전체 분포 카이제곱 p", f"{r2['p']:.3f}")
+
+        cd = pd.DataFrame({"두 번째 자릿수": np.arange(10), "벤포드": BENFORD_SECOND, "관측": r2["obs_prop"]})
+        bars = alt.Chart(cd).mark_bar(color=GRAY, size=28).encode(
+            x=alt.X("두 번째 자릿수:O", axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("벤포드:Q", axis=alt.Axis(format="%", title="비율"), scale=alt.Scale(zero=False, domain=[0.06, 0.14])),
+            tooltip=[alt.Tooltip("두 번째 자릿수:O"), alt.Tooltip("벤포드:Q", format=".2%")])
+        line = alt.Chart(cd).mark_line(color=ORANGE, point=alt.OverlayMarkDef(size=70)).encode(
+            x="두 번째 자릿수:O", y="관측:Q",
+            tooltip=[alt.Tooltip("두 번째 자릿수:O"), alt.Tooltip("관측:Q", format=".2%")])
+        st.altair_chart((bars + line).properties(height=300), use_container_width=True)
+        st.caption("회색 막대 = 벤포드 기대 비율, 주황 선 = 관측. 세로축은 6%부터 시작합니다(차이를 보이게 하려고).")
+
+        w0 = "많다" if r2["alt_zero"] == "greater" else "적다"
+        w9 = "적다" if r2["alt_nine"] == "less" else "많다"
+        st.markdown(f"- 이항검정(단측) H1: 0이 기대보다 **{w0}** → p = **{r2['p_zero']:.4f}**\n"
+                    f"- 이항검정(단측) H1: 9가 기대보다 **{w9}** → p = **{r2['p_nine']:.4f}**")
+
+        by = []
+        for y in sel_years:
+            v = df.loc[df["year"] == y, metric].dropna()
+            v = v[v > 0] if sign == "이익" else v[v < 0]
+            ry = second_digit_test(v, loss=(sign == "손실"))
+            if ry["n"]:
+                by.append({"사업연도": y, "n": ry["n"], "0 비율": ry["obs_prop"][0],
+                           "9 비율": ry["obs_prop"][9], "0 검정 p": ry["p_zero"], "9 검정 p": ry["p_nine"]})
+        st.markdown("**연도별**")
+        st.dataframe(pd.DataFrame(by).style.format({"0 비율": "{:.1%}", "9 비율": "{:.1%}",
+                                                     "0 검정 p": "{:.3f}", "9 검정 p": "{:.3f}"}),
+                     hide_index=True, use_container_width=True)
+        st.caption(f"벤포드 기대: 0 = {BENFORD_SECOND[0]:.1%}, 9 = {BENFORD_SECOND[9]:.1%}. "
+                   "여러 조합(지표·이익/손실·연도)을 보면 우연히 p < 0.05가 나오는 경우도 생기니 해석에 주의하세요.")
 
 # =============================================================================
 # 탭 3. 방법 설명

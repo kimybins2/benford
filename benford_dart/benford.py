@@ -145,6 +145,55 @@ def benford_from_counts(observed, n_digits: int = 1) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 두 번째 자릿수 (이익 반올림 검정용)
+# ---------------------------------------------------------------------------
+DIGITS_SECOND = np.arange(0, 10)
+# P(두 번째 자릿수 = d) = Σ(첫 자릿수 k=1~9) log10(1 + 1/(10k + d))
+#   → 0이 약 12.0%, 9가 약 8.5%. 첫 자릿수보다 훨씬 평평하다.
+BENFORD_SECOND = np.array([np.log10(1 + 1 / (10 * np.arange(1, 10) + d)).sum() for d in DIGITS_SECOND])
+
+
+def second_digits(values, min_value: float = 10) -> np.ndarray:
+    """금액 → 두 번째 자릿수(0~9). 1,980,000,000 → 9 / 2,010,000,000 → 0"""
+    x = pd.to_numeric(pd.Series(values), errors="coerce").abs().dropna()
+    x = x[x >= min_value].to_numpy()
+    if len(x) == 0:
+        return np.array([], dtype=int)
+    first_two = np.floor(x / 10.0 ** (np.floor(np.log10(x)) - 1)).astype(int)
+    first_two = np.clip(first_two, 10, 99)
+    return first_two % 10
+
+
+def second_digit_test(values, loss: bool = False) -> dict:
+    """
+    이익의 두 번째 자릿수 검정 (Carslaw 1988, Thomas 1989).
+
+    아이디어: 사람은 1.98억보다 2.0억을 훨씬 크게 느낀다. 그래서 이익이 '앞자리가 바뀌기 직전'이면
+    경영진이 살짝 끌어올려 넘기고 싶어 한다 → 두 번째 자릿수에 0이 많고 9가 적어진다.
+    손실은 반대로 줄여 보이고 싶어 한다(-2.01억 → -1.99억) → 9가 많고 0이 적어진다.
+
+    검정
+      - 카이제곱: 0~9 전체 분포가 벤포드 두 번째 자릿수 분포와 같은가 (H0: 같다)
+      - 이항검정(단측): 이익이면 'H1: 0의 비율 > 기대', 'H1: 9의 비율 < 기대'
+                        손실이면 방향을 뒤집는다.
+    """
+    d = second_digits(values)
+    n = len(d)
+    if n == 0:
+        return {"n": 0}
+    observed = np.bincount(d, minlength=10)
+    obs_prop = observed / n
+    chi2, p = stats.chisquare(f_obs=observed, f_exp=BENFORD_SECOND * n)
+    alt0, alt9 = ("less", "greater") if loss else ("greater", "less")
+    b0 = stats.binomtest(int(observed[0]), n, BENFORD_SECOND[0], alternative=alt0)
+    b9 = stats.binomtest(int(observed[9]), n, BENFORD_SECOND[9], alternative=alt9)
+    z = (obs_prop - BENFORD_SECOND) / np.sqrt(BENFORD_SECOND * (1 - BENFORD_SECOND) / n)
+    return {"n": n, "digits": DIGITS_SECOND, "observed": observed, "obs_prop": obs_prop,
+            "exp_prop": BENFORD_SECOND, "chi2": float(chi2), "p": float(p), "z": z,
+            "p_zero": float(b0.pvalue), "p_nine": float(b9.pvalue), "alt_zero": alt0, "alt_nine": alt9}
+
+
 _MAD_NULL_CACHE: dict = {}
 
 

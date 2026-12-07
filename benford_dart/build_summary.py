@@ -11,7 +11,8 @@ DART '재무정보 일괄다운로드' 원본 → 벤포드용 요약 파일
 요약 파일 한 줄 = 한 회사의 한 사업연도
   d1~d9   : 첫 자릿수가 1~9인 금액 개수
   dd10~dd99 : 첫 두 자릿수가 10~99인 금액 개수
-금액 자체는 저장하지 않는다. 벤포드 검정에는 자릿수 개수만 있으면 되기 때문.
+  op_income, net_income : 영업이익, 당기순이익 (원, 손실은 음수) → 이익 두 번째 자릿수 검정용
+그 밖의 금액은 저장하지 않는다. 벤포드 검정에는 자릿수 개수만 있으면 되기 때문.
 
 처리 규칙
   - 상장사(유가증권·코스닥)만
@@ -37,6 +38,7 @@ ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "raw"
 OUT = ROOT / "data"
 MARKETS = {"유가증권시장상장법인": "유가증권", "코스닥시장상장법인": "코스닥"}
+EARNINGS = {"dart_OperatingIncomeLoss": "op_income", "ifrs-full_ProfitLoss": "net_income"}
 
 csv.field_size_limit(10**7)
 
@@ -60,7 +62,7 @@ def year_of(name: str) -> int | None:
 
 
 def parse_file(raw: bytes):
-    """한 txt 파일 → (종목코드, 회사명, 시장, 업종코드, 업종명, 연결여부, 금액) 행들."""
+    """한 txt 파일 → (종목코드, 회사명, 시장, 업종코드, 업종명, 연결여부, 항목코드, 금액) 행들. 금액은 부호 유지."""
     text = raw.decode("cp949", errors="replace")
     reader = csv.reader(io.StringIO(text), delimiter="\t")
     header = [h.strip() for h in next(reader)]
@@ -68,6 +70,7 @@ def parse_file(raw: bytes):
     col = {h: i for i, h in enumerate(header) if h}
     i_kind, i_code, i_name = col["재무제표종류"], col["종목코드"], col["회사명"]
     i_mkt, i_ind, i_indnm, i_cur = col["시장구분"], col["업종"], col["업종명"], col["당기"]
+    i_item = col["항목코드"]
     for row in reader:
         if len(row) <= i_cur:
             continue
@@ -78,13 +81,13 @@ def parse_file(raw: bytes):
         if not amt:
             continue
         try:
-            v = abs(float(amt))
+            v = float(amt)
         except ValueError:
             continue
         # 표 이름 끝부분: 2022년 이전 "-연결재무제표"/"-별도재무제표", 2023년부터 " - 연결"/" - 별도"
         consolidated = "연결" in row[i_kind].rsplit("-", 1)[-1]
         yield (row[i_code].strip().strip("[]"), row[i_name].strip(), mkt,
-               row[i_ind].strip(), row[i_indnm].strip(), consolidated, v)
+               row[i_ind].strip(), row[i_indnm].strip(), consolidated, row[i_item].strip(), v)
 
 
 def lead_digits(values: np.ndarray):
@@ -101,6 +104,7 @@ def main():
     # (연도, 종목코드) → 회사 정보, 연결/별도별 금액 집합
     info = {}
     amounts = defaultdict(lambda: {True: set(), False: set()})
+    earnings = defaultdict(lambda: {True: {}, False: {}})   # 처음 나온 값을 쓴다
     n_files = 0
     for fname, raw in iter_txt(RAW):
         year = year_of(fname)
@@ -108,10 +112,13 @@ def main():
             print(f"  연도를 알 수 없어 건너뜀: {fname}")
             continue
         n_files += 1
-        for code, name, mkt, ind, indnm, cons, v in parse_file(raw):
+        for code, name, mkt, ind, indnm, cons, item, v in parse_file(raw):
+            key = (year, code)
+            if item in EARNINGS:
+                earnings[key][cons].setdefault(EARNINGS[item], v)
+            v = abs(v)
             if v < 10:
                 continue
-            key = (year, code)
             info[key] = (name, mkt, ind, indnm)
             amounts[key][cons].add(v)   # set → 같은 금액은 자동으로 한 번만
     print(f"txt {n_files}개 읽음, 회사-연도 {len(info):,}개")
@@ -129,6 +136,9 @@ def main():
         row = {"year": key[0], "stock_code": key[1], "corp_name": name, "market": mkt,
                "industry_code": ind, "industry_name": indnm,
                "fs": "연결" if cons else "별도", "n": len(vals)}
+        e = earnings[key]
+        for field in EARNINGS.values():   # 고른 재무제표(연결/별도)의 값, 없으면 다른 쪽
+            row[field] = e[cons].get(field, e[not cons].get(field))
         row.update({f"d{d}": int(c) for d, c in zip(range(1, 10), c1)})
         row.update({f"dd{d}": int(c) for d, c in zip(range(10, 100), c2)})
         rows.append(row)
